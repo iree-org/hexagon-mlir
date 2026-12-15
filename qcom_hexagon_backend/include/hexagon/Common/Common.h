@@ -32,7 +32,11 @@ bool isMemorySpaceIntTypeOrDefault(mlir::MemRefType type, int &memSpaceID);
 /// Return `true` if memref address-space is VTCM.
 bool isInVTCMAddressSpace(MemRefType type);
 
-/// Return `true` if memref type has static shape and is contiguous.
+/// Return `true` if memref type is contiguous.
+/// A memref that does not give its strides always is.
+/// For one that gives them, the shape must be static to tell,
+/// except for the leading dimension: if only that one is dynamic,
+/// the type counts as contiguous if it is for every number of rows.
 bool isContiguousMemrefType(MemRefType type);
 
 /// Return `true` if memref type is a strided multi-dim memref type. If so,
@@ -40,7 +44,8 @@ bool isContiguousMemrefType(MemRefType type);
 bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
                                  int64_t &width);
 
-/// Whether HexmemCpyToDMA can express a copy between these views.
+/// Whether HexmemCpyToDMA can express a copy between these views. Only the
+/// leading dimension may be dynamic.
 bool canLowerCopyToDMA(MemRefType source, MemRefType target);
 
 // LLVM ptr type conversion to support llvm hexagon backend.

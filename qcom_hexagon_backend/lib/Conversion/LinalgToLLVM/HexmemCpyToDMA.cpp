@@ -15,8 +15,10 @@
 #include "hexagon/Common/Common.h"
 #include "hexagon/Conversion/LinalgToLLVM/LinalgToLLVM.h"
 #include "hexagon/Dialect/HexagonMem/IR/HexagonMemDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "hexmem-cpy-to-dma"
@@ -35,8 +37,8 @@ struct HexmemCpyToDMAPass
     : public ::impl::HexmemCpyToDMABase<HexmemCpyToDMAPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry
-        .insert<memref::MemRefDialect, mlir::hexagonmem::HexagonMemDialect>();
+    registry.insert<arith::ArithDialect, memref::MemRefDialect,
+                    scf::SCFDialect, mlir::hexagonmem::HexagonMemDialect>();
   }
 
   void runOnOperation() override;
@@ -94,9 +96,39 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
     return;
 
   // All early returns above are before any IR modification.
-  // Allocate a tag buffer for DMA operations
-  auto tagType = MemRefType::get({1}, rewriter.getI32Type());
-  Value tagAlloc = memref::AllocOp::create(rewriter, loc, tagType);
+
+  // A copy with a static size of 0 copies nothing:
+  // delete the no-op
+  if (llvm::is_contained(sourceMemRefType.getShape(), 0) ||
+      llvm::is_contained(targetMemRefType.getShape(), 0)) {
+    rewriter.eraseOp(copyOp);
+    return;
+  }
+
+  // The number of rows, i.e. the size of the leading dimension, which is the
+  // only one that may be dynamic. A rank-0 memref is a single element.
+  std::optional<int64_t> staticNumRows;
+  if (rank == 0) {
+    staticNumRows = 1;
+  } else {
+    for (MemRefType type : {sourceMemRefType, targetMemRefType}) {
+      int64_t size = type.getDimSize(0);
+      if (!ShapedType::isDynamic(size))
+        staticNumRows = size;
+    }
+  }
+  auto createNumRows = [&]() -> Value {
+    if (staticNumRows)
+      return getI32Const(loc, rewriter, *staticNumRows);
+    return memref::DimOp::create(rewriter, loc, source, zero);
+  };
+
+  // The tag buffer for DMA operations.
+  Value tagAlloc;
+  auto createTagAlloc = [&]() {
+    auto tagType = MemRefType::get({1}, rewriter.getI32Type());
+    tagAlloc = memref::AllocOp::create(rewriter, loc, tagType);
+  };
 
   // Reuse shared constants for tag and index access
   SmallVector<Value, 1> tagIndex = {zero};
@@ -116,6 +148,8 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
 
   if ((rank > 2) && (!isContiguousMemrefType(sourceMemRefType) ||
                      !isContiguousMemrefType(targetMemRefType))) {
+    createTagAlloc();
+
     // Generate nested loops for dimensions beyond the last two
     SmallVector<Value, 8> loopIvs;
     scf::ForOp outerLoop;
@@ -123,9 +157,10 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
 
     // Create inner loops for the remaining (rank - 2) dimensions
     for (int64_t i = 0; i < rank - 2; ++i) {
-      curLoop = scf::ForOp::create(
-          rewriter, loc, zero,
-          getI32Const(loc, rewriter, sourceMemRefType.getDimSize(i)), one);
+      Value upperBound =
+          i == 0 ? createNumRows()
+                 : getI32Const(loc, rewriter, sourceMemRefType.getDimSize(i));
+      curLoop = scf::ForOp::create(rewriter, loc, zero, upperBound, one);
       rewriter.setInsertionPointToStart(curLoop.getBody());
       loopIvs.push_back(curLoop.getInductionVar());
 
@@ -189,8 +224,24 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
     rewriter.setInsertionPointAfter(outerLoop);
     memref::DeallocOp::create(rewriter, loc, tagAlloc);
   } else {
-    Value numElements =
-        getI32Const(loc, rewriter, sourceMemRefType.getNumElements());
+    int64_t rowElements = 1;
+    for (int64_t size : sourceMemRefType.getShape().drop_front(rank > 0))
+      rowElements *= size;
+    Value numElements;
+    if (staticNumRows) {
+      createTagAlloc();
+      numElements = getI32Const(loc, rewriter, *staticNumRows * rowElements);
+    } else {
+      // Copy nothing if there are no rows
+      Value numRows = createNumRows();
+      Value hasRows = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::ne, numRows, zero);
+      auto ifOp = scf::IfOp::create(rewriter, loc, hasRows);
+      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+      createTagAlloc();
+      numElements = arith::MulIOp::create(
+          rewriter, loc, numRows, getI32Const(loc, rewriter, rowElements));
+    }
     if (isContiguousMemrefType(sourceMemRefType) &&
         isContiguousMemrefType(targetMemRefType)) {
 

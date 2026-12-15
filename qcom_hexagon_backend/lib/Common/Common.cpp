@@ -34,13 +34,34 @@ bool isInVTCMAddressSpace(MemRefType type) {
   return false;
 }
 
+/// Returns `type` with a dynamic leading dimension set to 2, if that is its
+/// only dynamic dimension. Any other type is returned as is.
+static MemRefType withStaticLeadingDim(MemRefType type) {
+  ArrayRef<int64_t> shape = type.getShape();
+  if (shape.empty() || !ShapedType::isDynamic(shape.front()) ||
+      llvm::any_of(shape.drop_front(), ShapedType::isDynamic))
+    return type;
+  SmallVector<int64_t> staticShape(shape);
+  staticShape.front() = 2;
+  return MemRefType::Builder(type).setShape(staticShape);
+}
+
 bool isContiguousMemrefType(MemRefType type) {
   auto memrefType = dyn_cast<mlir::MemRefType>(type);
-
-  return memrefType &&
-         (memrefType.getLayout().isIdentity() ||
-	  (memrefType.hasStaticShape() && memrefType.getNumElements() > 0 &&
-           memref::isStaticShapeAndContiguousRowMajor(memrefType)));
+  if (!memrefType)
+    return false;
+  if (memrefType.getLayout().isIdentity())
+    return true;
+  /// The result is contiguous iff `type` is for every number of rows.
+  ///  A memref is contiguous iff each stride is the product of the sizes after
+  ///  it. No stride depends on the size of the leading dimension, so the answer
+  ///  is the same for 2 or more rows. A dimension of size 1 is the exception:
+  ///  its stride is never used, so the check skips it.
+  ///  Thus, we can check if the dynamic shape is contiguous if we replace the
+  ///  first dim with 2
+  memrefType = withStaticLeadingDim(memrefType);
+  return memrefType.hasStaticShape() && memrefType.getNumElements() > 0 &&
+         memref::isStaticShapeAndContiguousRowMajor(memrefType);
 }
 
 bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
@@ -77,9 +98,16 @@ bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
   return false;
 }
 
-bool canLowerCopyToDMA(MemRefType sourceMemRefType, MemRefType targetMemRefType) {
-  // Skip lowering for non-static
-  if (!sourceMemRefType.hasStaticShape() || !targetMemRefType.hasStaticShape())
+bool canLowerCopyToDMA(MemRefType sourceMemRefType,
+                       MemRefType targetMemRefType) {
+  // Only the leading dimension may be dynamic. The DMA takes the number of
+  // rows at run time. A rank-0 memref has no dimensions and is static.
+  auto hasStaticInnerDims = [](MemRefType type) {
+    return type.getRank() == 0 ||
+           llvm::none_of(type.getShape().drop_front(), ShapedType::isDynamic);
+  };
+  if (!hasStaticInnerDims(sourceMemRefType) ||
+      !hasStaticInnerDims(targetMemRefType))
     return false;
 
   int sourceMemSpace, targetMemSpace;
