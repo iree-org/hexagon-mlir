@@ -98,18 +98,8 @@ bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
   return false;
 }
 
-bool canLowerCopyToDMA(MemRefType sourceMemRefType,
-                       MemRefType targetMemRefType) {
-  // Only the leading dimension may be dynamic. The DMA takes the number of
-  // rows at run time. A rank-0 memref has no dimensions and is static.
-  auto hasStaticInnerDims = [](MemRefType type) {
-    return type.getRank() == 0 ||
-           llvm::none_of(type.getShape().drop_front(), ShapedType::isDynamic);
-  };
-  if (!hasStaticInnerDims(sourceMemRefType) ||
-      !hasStaticInnerDims(targetMemRefType))
-    return false;
-
+bool canPotentiallyLowerCopyToDMA(MemRefType sourceMemRefType,
+                                  MemRefType targetMemRefType) {
   int sourceMemSpace, targetMemSpace;
   // Unknown memory space - don't lower
   if (!isMemorySpaceIntTypeOrDefault(sourceMemRefType, sourceMemSpace) ||
@@ -119,30 +109,29 @@ bool canLowerCopyToDMA(MemRefType sourceMemRefType,
   if (targetMemSpace == sourceMemSpace)
     return false;
 
-  // If any of source/target is not (multiDim-strided or contiguous), don't
-  // lower
-  auto isContiguousOrMultiDimMemrefType = [&](MemRefType type) {
-    int64_t stride, width;
-    return isContiguousMemrefType(type) ||
-           isStridedMultiDimMemrefType(type, stride, width);
-  };
+  // Two contiguous views: one 1-D DMA, whatever the sizes.
+  bool sourceIsContiguous = isContiguousMemrefType(sourceMemRefType);
+  bool targetIsContiguous = isContiguousMemrefType(targetMemRefType);
+  if (sourceIsContiguous && targetIsContiguous)
+    return true;
 
-  if (!isContiguousOrMultiDimMemrefType(sourceMemRefType) ||
-      !isContiguousOrMultiDimMemrefType(targetMemRefType))
+  // Otherwise the DMA takes the stride of one side only. That side must be in
+  // DDR, and the other side must be a contiguous view in VTCM.
+  MemRefType stridedType;
+  if (sourceMemSpace == DEFAULT_DDR_ADDRESS_SPACE &&
+      targetMemSpace == VTCM_ADDRESS_SPACE && targetIsContiguous)
+    stridedType = sourceMemRefType;
+  else if (sourceMemSpace == VTCM_ADDRESS_SPACE &&
+           targetMemSpace == DEFAULT_DDR_ADDRESS_SPACE && sourceIsContiguous)
+    stridedType = targetMemRefType;
+  else
     return false;
 
-  // Skip DMA conversion for strided multi-dim memrefs unless
-  //  transferring DDR->VTCM (source) or VTCM->DDR (target)
-  int64_t stride, width;
-  if ((isStridedMultiDimMemrefType(sourceMemRefType, stride, width) &&
-       !(sourceMemSpace == DEFAULT_DDR_ADDRESS_SPACE &&
-         targetMemSpace == VTCM_ADDRESS_SPACE)) ||
-      (isStridedMultiDimMemrefType(targetMemRefType, stride, width) &&
-       !(targetMemSpace == DEFAULT_DDR_ADDRESS_SPACE &&
-         sourceMemSpace == VTCM_ADDRESS_SPACE)))
-    return false;
-
-  return true;
+  // Rows of the strided view, in 2-D slabs if its rank is > 2. Sizes and
+  // strides may be dynamic: HexmemCpyToDMA checks that the view can be copied
+  // as rows, at compile time where the type gives the sizes and strides, else
+  // at run time.
+  return stridedType.isStrided();
 }
 
 void addTypeConversions(MLIRContext *context,

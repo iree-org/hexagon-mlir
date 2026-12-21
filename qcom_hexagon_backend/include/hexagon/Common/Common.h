@@ -44,9 +44,14 @@ bool isContiguousMemrefType(MemRefType type);
 bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
                                  int64_t &width);
 
-/// Whether HexmemCpyToDMA can express a copy between these views. Only the
-/// leading dimension may be dynamic.
-bool canLowerCopyToDMA(MemRefType source, MemRefType target);
+/// Whether HexmemCpyToDMA may be able to express a copy between these views.
+/// Either both are contiguous, or one is a contiguous view in VTCM and the
+/// other a strided view in DDR. Sizes and strides may be dynamic:
+/// HexmemCpyToDMA then checks whether the strided view can be copied as rows.
+/// Where the types decide that check, it folds at compile time, and a copy that
+/// fails it stays a copy. Otherwise the check runs at run time, with the copy
+/// as fallback.
+bool canPotentiallyLowerCopyToDMA(MemRefType source, MemRefType target);
 
 // LLVM ptr type conversion to support llvm hexagon backend.
 void addTypeConversions(MLIRContext *context, LLVMTypeConverter &typeConverter);

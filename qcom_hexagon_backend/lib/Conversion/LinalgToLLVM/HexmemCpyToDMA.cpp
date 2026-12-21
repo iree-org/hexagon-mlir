@@ -19,6 +19,8 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "hexmem-cpy-to-dma"
@@ -37,11 +39,20 @@ struct HexmemCpyToDMAPass
     : public ::impl::HexmemCpyToDMABase<HexmemCpyToDMAPass> {
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, memref::MemRefDialect,
-                    scf::SCFDialect, mlir::hexagonmem::HexagonMemDialect>();
+    registry.insert<arith::ArithDialect, memref::MemRefDialect, scf::SCFDialect,
+                    mlir::hexagonmem::HexagonMemDialect>();
   }
 
   void runOnOperation() override;
+};
+
+/// Records the operations a builder inserts.
+struct InsertedOps : public OpBuilder::Listener {
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint previous) override {
+    ops.push_back(op);
+  }
+  SmallVector<Operation *> ops;
 };
 
 static Value getI32Const(Location loc, IRRewriter &rewriter, int val) {
@@ -62,7 +73,7 @@ template <typename CopyOpTy> static bool isValidCandidate(CopyOpTy op) {
   assert(sourceMemRefType && targetMemRefType &&
          "Expected Memref type as source and target to copy op");
 
-  return canLowerCopyToDMA(sourceMemRefType, targetMemRefType);
+  return canPotentiallyLowerCopyToDMA(sourceMemRefType, targetMemRefType);
 }
 
 template <typename CopyOpTy>
@@ -97,30 +108,51 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
 
   // All early returns above are before any IR modification.
 
-  // A copy with a static size of 0 copies nothing:
-  // delete the no-op
-  if (llvm::is_contained(sourceMemRefType.getShape(), 0) ||
-      llvm::is_contained(targetMemRefType.getShape(), 0)) {
-    rewriter.eraseOp(copyOp);
-    return;
+  // The size of dimension `i`: static if either side gives it.
+  // not strictly necessary for correctness, but will make the conditions
+  // checked later (for dynamic sizes) fold away as constants
+  auto getStaticDimSize = [&](int64_t i) -> std::optional<int64_t> {
+    for (MemRefType type : {sourceMemRefType, targetMemRefType})
+      if (!ShapedType::isDynamic(type.getDimSize(i)))
+        return type.getDimSize(i);
+    return std::nullopt;
+  };
+  // Created once, where first needed: that point dominates every later use.
+  SmallVector<Value> dimSizes(rank);
+  auto createDimSize = [&](int64_t i) -> Value {
+    if (dimSizes[i])
+      return dimSizes[i];
+    if (std::optional<int64_t> size = getStaticDimSize(i))
+      return dimSizes[i] = getI32Const(loc, rewriter, *size);
+    Value index = i == 0 ? zero : getI32Const(loc, rewriter, i);
+    return dimSizes[i] = memref::DimOp::create(rewriter, loc, source, index);
+  };
+
+  // At most one side is not contiguous: a strided view in DDR (see
+  // canPotentiallyLowerCopyToDMA). The DMA takes its row stride.
+  Value stridedView;
+  ArrayRef<int64_t> viewStrides;
+  if (!isContiguousMemrefType(sourceMemRefType)) {
+    stridedView = source;
+    viewStrides = sourceStrides;
+  } else if (!isContiguousMemrefType(targetMemRefType)) {
+    stridedView = target;
+    viewStrides = targetStrides;
   }
 
-  // The number of rows, i.e. the size of the leading dimension, which is the
-  // only one that may be dynamic. A rank-0 memref is a single element.
-  std::optional<int64_t> staticNumRows;
-  if (rank == 0) {
-    staticNumRows = 1;
-  } else {
-    for (MemRefType type : {sourceMemRefType, targetMemRefType}) {
-      int64_t size = type.getDimSize(0);
-      if (!ShapedType::isDynamic(size))
-        staticNumRows = size;
-    }
-  }
-  auto createNumRows = [&]() -> Value {
-    if (staticNumRows)
-      return getI32Const(loc, rewriter, *staticNumRows);
-    return memref::DimOp::create(rewriter, loc, source, zero);
+  // The stride of dimension `i` of the strided view: static if its type
+  // gives it, else read from the view at run time.
+  memref::ExtractStridedMetadataOp metadata;
+  SmallVector<Value> strideValues(rank);
+  auto createStride = [&](int64_t i) -> Value {
+    if (strideValues[i])
+      return strideValues[i];
+    if (!ShapedType::isDynamic(viewStrides[i]))
+      return strideValues[i] = getI32Const(loc, rewriter, viewStrides[i]);
+    if (!metadata)
+      metadata =
+          memref::ExtractStridedMetadataOp::create(rewriter, loc, stridedView);
+    return strideValues[i] = metadata.getStrides()[i];
   };
 
   // The tag buffer for DMA operations.
@@ -132,140 +164,154 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
 
   // Reuse shared constants for tag and index access
   SmallVector<Value, 1> tagIndex = {zero};
-
   SmallVector<Value, 8> zeroIndices(rank, zero);
-  SmallVector<Value, 8> tileIndices(rank, zero);
-  SmallVector<Value, 2> zeroIndex(1, zero);
 
-  auto emitDMA = [loc, &rewriter, &tagAlloc, &tagIndex](
-                     Value src, Value dst, SmallVector<Value, 8> srcIndices,
-                     SmallVector<Value, 8> destIndices, Value numElements,
-                     Value stride, Value width) {
-    memref::DmaStartOp::create(rewriter, loc, src, srcIndices, dst, destIndices,
-                               numElements, tagAlloc, tagIndex, stride, width);
-    memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
+  // The conditions below are built with createOrFold, so those on static
+  // sizes and strides fold to constants. Record the ops created, to erase
+  // those left unused once the conditions have folded.
+  InsertedOps inserted;
+  OpBuilder::Listener *previousListener = rewriter.getListener();
+  rewriter.setListener(&inserted);
+  // helper for removal called later, before we return
+  auto eraseUnusedInsertedOps = [&]() {
+    rewriter.setListener(previousListener);
+    for (Operation *op : llvm::reverse(inserted.ops))
+      if (isOpTriviallyDead(op))
+        rewriter.eraseOp(op);
+  };
+  // condition creation helpers
+  auto createCmpFold = [&](arith::CmpIPredicate predicate, Value lhs,
+                           Value rhs) -> Value {
+    return rewriter.createOrFold<arith::CmpIOp>(loc, predicate, lhs, rhs);
+  };
+  auto createAndFold = [&](Value lhs, Value rhs) -> Value {
+    if (!lhs)
+      return rhs;
+    return rewriter.createOrFold<arith::AndIOp>(loc, lhs, rhs);
+  };
+  auto createMulFold = [&](Value lhs, Value rhs) -> Value {
+    if (!lhs)
+      return rhs;
+    return rewriter.createOrFold<arith::MulIOp>(loc, lhs, rhs);
   };
 
-  if ((rank > 2) && (!isContiguousMemrefType(sourceMemRefType) ||
-                     !isContiguousMemrefType(targetMemRefType))) {
-    createTagAlloc();
-
-    // Generate nested loops for dimensions beyond the last two
-    SmallVector<Value, 8> loopIvs;
-    scf::ForOp outerLoop;
-    scf::ForOp curLoop;
-
-    // Create inner loops for the remaining (rank - 2) dimensions
-    for (int64_t i = 0; i < rank - 2; ++i) {
-      Value upperBound =
-          i == 0 ? createNumRows()
-                 : getI32Const(loc, rewriter, sourceMemRefType.getDimSize(i));
-      curLoop = scf::ForOp::create(rewriter, loc, zero, upperBound, one);
-      rewriter.setInsertionPointToStart(curLoop.getBody());
-      loopIvs.push_back(curLoop.getInductionVar());
-
-      if (i == 0) {
-        outerLoop = curLoop; // The first loop is the outermost loop
-      }
-    }
-
-    SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
-    SmallVector<OpFoldResult> sizes(rank, rewriter.getIndexAttr(1));
-    SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
-
-    for (int64_t i = 0; i < loopIvs.size(); ++i) {
-      offsets[i] = loopIvs[i];
-      tileIndices[i] = loopIvs[i];
-    }
-
-    // if transfer from DDR to VTCM
-    // (sourceMemSpace == DEFAULT_DDR_ADDRESS_SPACE && targetMemSpace ==
-    // VTCM_ADDRESS_SPACE)
-    if (sourceMemSpace == DEFAULT_DDR_ADDRESS_SPACE &&
-        targetMemSpace == VTCM_ADDRESS_SPACE) {
-      int64_t numElements = targetStrides[rank - 3];
-      Value numElementsVal =
-          arith::ConstantIndexOp::create(rewriter, loc, numElements);
-      auto shape = targetMemRefType.getShape();
-      sizes[rank - 1] = rewriter.getIndexAttr(shape[rank - 1]);
-      sizes[rank - 2] = rewriter.getIndexAttr(shape[rank - 2]);
-
-      auto srcStride = memref::SubViewOp::create(rewriter, loc, source, offsets,
-                                                 sizes, strides);
-      int64_t stride = 0, width = 0;
-      bool found =
-          isStridedMultiDimMemrefType(sourceMemRefType, stride, width) ||
-          isStridedMultiDimMemrefType(targetMemRefType, stride, width);
-      assert(found && "Expected at least one strided multi-dim memref");
-      emitDMA(srcStride, target, zeroIndices, tileIndices, numElementsVal,
-              getI32Const(loc, rewriter, stride),
-              getI32Const(loc, rewriter, width));
-    } else {
-      int64_t numElements = sourceStrides[rank - 3];
-      Value numElementsVal =
-          arith::ConstantIndexOp::create(rewriter, loc, numElements);
-      auto shape = sourceMemRefType.getShape();
-      sizes[rank - 1] = rewriter.getIndexAttr(shape[rank - 1]);
-      sizes[rank - 2] = rewriter.getIndexAttr(shape[rank - 2]);
-
-      auto dstStride = memref::SubViewOp::create(rewriter, loc, target, offsets,
-                                                 sizes, strides);
-      int64_t stride = 0, width = 0;
-      bool found =
-          isStridedMultiDimMemrefType(sourceMemRefType, stride, width) ||
-          isStridedMultiDimMemrefType(targetMemRefType, stride, width);
-      assert(found && "Expected at least one strided multi-dim memref");
-      emitDMA(source, dstStride, tileIndices, zeroIndices, numElementsVal,
-              getI32Const(loc, rewriter, stride),
-              getI32Const(loc, rewriter, width));
-    }
-
-    // Deallocate tag buffer
-    rewriter.setInsertionPointAfter(outerLoop);
-    memref::DeallocOp::create(rewriter, loc, tagAlloc);
-  } else {
-    int64_t rowElements = 1;
-    for (int64_t size : sourceMemRefType.getShape().drop_front(rank > 0))
-      rowElements *= size;
-    Value numElements;
-    if (staticNumRows) {
-      createTagAlloc();
-      numElements = getI32Const(loc, rewriter, *staticNumRows * rowElements);
-    } else {
-      // Copy nothing if there are no rows
-      Value numRows = createNumRows();
-      Value hasRows = arith::CmpIOp::create(
-          rewriter, loc, arith::CmpIPredicate::ne, numRows, zero);
-      auto ifOp = scf::IfOp::create(rewriter, loc, hasRows);
-      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-      createTagAlloc();
-      numElements = arith::MulIOp::create(
-          rewriter, loc, numRows, getI32Const(loc, rewriter, rowElements));
-    }
-    if (isContiguousMemrefType(sourceMemRefType) &&
-        isContiguousMemrefType(targetMemRefType)) {
-
-      memref::DmaStartOp::create(rewriter, loc, copyOp.getSource(), zeroIndices,
-                                 copyOp.getTarget(), zeroIndices, numElements,
-                                 tagAlloc, zeroIndex);
-      memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
-    } else {
-      int64_t stride = 0, width = 0;
-      bool found =
-          isStridedMultiDimMemrefType(sourceMemRefType, stride, width) ||
-          isStridedMultiDimMemrefType(targetMemRefType, stride, width);
-      assert(found && "Expected at least one strided multi-dim memref");
-      memref::DmaStartOp::create(rewriter, loc, copyOp.getSource(), zeroIndices,
-                                 copyOp.getTarget(), zeroIndices, numElements,
-                                 tagAlloc, zeroIndex,
-                                 getI32Const(loc, rewriter, stride),
-                                 getI32Const(loc, rewriter, width));
-      memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
-    }
-
-    // Deallocate tag buffer
-    memref::DeallocOp::create(rewriter, loc, tagAlloc);
+  // Whether there is something to copy: no size is 0.
+  SmallVector<Value> sizes;
+  Value hasElements;
+  for (int64_t i = 0; i < rank; ++i) {
+    sizes.push_back(createDimSize(i));
+    // Size != 0: dimension `i` has at least one element.
+    hasElements =
+        createAndFold(hasElements, createCmpFold(arith::CmpIPredicate::ne,
+                                                 sizes.back(), zero));
   }
+
+  // Whether the strided view can be copied as rows, one 2-D slab of its two
+  // innermost dimensions at a time.
+  Value isRows;
+  if (stridedView) {
+    // Innermost stride == 1: a row is one run of memory.
+    isRows =
+        createCmpFold(arith::CmpIPredicate::eq, createStride(rank - 1), one);
+    // Row stride >= row width: the rows of a slab don't overlap.
+    if (rank >= 2)
+      isRows = createAndFold(isRows, createCmpFold(arith::CmpIPredicate::sge,
+                                                   createStride(rank - 2),
+                                                   createDimSize(rank - 1)));
+  }
+  // check which checks folded away and which branches we need to emit
+
+  // Never has elements: the copy is a no-op, erase it.
+  if (hasElements && matchPattern(hasElements, m_Zero())) {
+    DBG("erased, the copy has no elements: " << *copyOp.getOperation());
+    eraseUnusedInsertedOps();
+    rewriter.eraseOp(copyOp);
+    return;
+  }
+  // Never rows: keep the copy.
+  if (isRows && matchPattern(isRows, m_Zero())) {
+    DBG("not lowered, the view is not rows: " << *copyOp.getOperation());
+    eraseUnusedInsertedOps();
+    return;
+  }
+
+  // Not known: check at run time.
+  if (hasElements && !matchPattern(hasElements, m_One())) {
+    auto ifOp = scf::IfOp::create(rewriter, loc, hasElements);
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+    // insertion to if has elements to copy
+    // no need for else branch: nothing to do for 0-sized copy
+  }
+  // Not known: check at run time
+  if (isRows && !matchPattern(isRows, m_One())) {
+    auto ifOp =
+        scf::IfOp::create(rewriter, loc, isRows, /*withElseRegion=*/true);
+    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    // Keep the copy as fallback if, at run time, the view is not rows.
+    rewriter.clone(*copyOp.getOperation());
+    // Continue in the branch that uses the DMA.
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+  }
+
+  createTagAlloc();
+
+  if (!stridedView || rank == 1) {
+    // Both sides are contiguous, or the strided view of rank 1 passed the
+    // check above and so is contiguous: one 1-D DMA.
+    Value numElements;
+    for (Value size : sizes)
+      numElements = createMulFold(numElements, size);
+    if (!numElements)
+      numElements = getI32Const(loc, rewriter, 1);
+    memref::DmaStartOp::create(rewriter, loc, source, zeroIndices, target,
+                               zeroIndices, numElements, tagAlloc, tagIndex);
+    memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
+  } else {
+    // One 2-D DMA per slab, in a loop nest over the dimensions outside it.
+    SmallVector<Value, 8> slabIndices(rank, zero);
+    Operation *outerLoop = nullptr;
+    // loop over outer dims
+    for (int64_t i = 0; i < rank - 2; ++i) {
+      auto loop = scf::ForOp::create(rewriter, loc, zero, sizes[i], one);
+      if (!outerLoop)
+        outerLoop = loop;
+      rewriter.setInsertionPointToStart(loop.getBody());
+      slabIndices[i] = loop.getInductionVar();
+    }
+
+    // The slab of the strided view. The contiguous side is addressed through
+    // the indices of the DMA instead.
+    Value slab = stridedView;
+    if (rank > 2) {
+      SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
+      for (int64_t i = 0; i < rank - 2; ++i)
+        offsets[i] = slabIndices[i];
+      SmallVector<OpFoldResult> slabSizes(rank, rewriter.getIndexAttr(1));
+      slabSizes[rank - 2] = getAsOpFoldResult(sizes[rank - 2]);
+      slabSizes[rank - 1] = getAsOpFoldResult(sizes[rank - 1]);
+      SmallVector<OpFoldResult> unitStrides(rank, rewriter.getIndexAttr(1));
+      slab = memref::SubViewOp::create(rewriter, loc, stridedView, offsets,
+                                       slabSizes, unitStrides);
+    }
+    bool sourceIsStrided = stridedView == source;
+    Value dmaSource = sourceIsStrided ? slab : source;
+    Value dmaTarget = sourceIsStrided ? target : slab;
+    ArrayRef<Value> sourceIndices = sourceIsStrided ? zeroIndices : slabIndices;
+    ArrayRef<Value> targetIndices = sourceIsStrided ? slabIndices : zeroIndices;
+
+    Value numElements = createMulFold(sizes[rank - 2], sizes[rank - 1]);
+    memref::DmaStartOp::create(rewriter, loc, dmaSource, sourceIndices,
+                               dmaTarget, targetIndices, numElements, tagAlloc,
+                               tagIndex, createStride(rank - 2),
+                               sizes[rank - 1]);
+    memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
+    if (outerLoop)
+      rewriter.setInsertionPointAfter(outerLoop);
+  }
+
+  // Deallocate tag buffer
+  memref::DeallocOp::create(rewriter, loc, tagAlloc);
+  eraseUnusedInsertedOps();
 
   // Erase the original copy operation
   rewriter.eraseOp(copyOp);
