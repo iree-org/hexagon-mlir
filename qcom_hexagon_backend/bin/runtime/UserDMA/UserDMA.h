@@ -51,7 +51,8 @@ public:
    * \param srcAS Source address space
    * \param dst Destination address
    * \param dstAS Destination address space
-   * \param length Length in bytes to copy
+   * \param length Length in bytes to copy. A length that does not fit into one
+   *        descriptor is split into several.
    * \param bypassCacheSrc should cache be bypassed when reading from src?
    * \param bypassCacheDst should cache be bypassed when writing to dst?
    * \returns a token that could be used for waiting on this DMA
