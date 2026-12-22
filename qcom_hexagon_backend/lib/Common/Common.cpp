@@ -98,22 +98,22 @@ bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
   return false;
 }
 
-bool canPotentiallyLowerCopyToDMA(MemRefType sourceMemRefType,
-                                  MemRefType targetMemRefType) {
+CopyToDMA classifyCopyToDMA(MemRefType sourceMemRefType,
+                            MemRefType targetMemRefType) {
   int sourceMemSpace, targetMemSpace;
   // Unknown memory space - don't lower
   if (!isMemorySpaceIntTypeOrDefault(sourceMemRefType, sourceMemSpace) ||
       !isMemorySpaceIntTypeOrDefault(targetMemRefType, targetMemSpace))
-    return false;
+    return CopyToDMA::Never;
 
   if (targetMemSpace == sourceMemSpace)
-    return false;
+    return CopyToDMA::Never;
 
   // Two contiguous views: one 1-D DMA, whatever the sizes.
   bool sourceIsContiguous = isContiguousMemrefType(sourceMemRefType);
   bool targetIsContiguous = isContiguousMemrefType(targetMemRefType);
   if (sourceIsContiguous && targetIsContiguous)
-    return true;
+    return CopyToDMA::Always;
 
   // Otherwise the DMA takes the stride of one side only. That side must be in
   // DDR, and the other side must be a contiguous view in VTCM.
@@ -125,13 +125,43 @@ bool canPotentiallyLowerCopyToDMA(MemRefType sourceMemRefType,
            targetMemSpace == DEFAULT_DDR_ADDRESS_SPACE && sourceIsContiguous)
     stridedType = targetMemRefType;
   else
-    return false;
+    return CopyToDMA::Never;
 
-  // Rows of the strided view, in 2-D slabs if its rank is > 2. Sizes and
-  // strides may be dynamic: HexmemCpyToDMA checks that the view can be copied
-  // as rows, at compile time where the type gives the sizes and strides, else
-  // at run time.
-  return stridedType.isStrided();
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(stridedType.getStridesAndOffset(strides, offset)))
+    return CopyToDMA::Never;
+
+  // No elements: the copy is erased, whatever the strides.
+  if (llvm::is_contained(sourceMemRefType.getShape(), 0) ||
+      llvm::is_contained(targetMemRefType.getShape(), 0))
+    return CopyToDMA::Always;
+
+  // A single element.
+  int64_t rank = stridedType.getRank();
+  if (rank == 0)
+    return CopyToDMA::Always;
+
+  // The strided view must be made of rows, in 2-D slabs if its rank is > 2.
+  // HexmemCpyToDMA emits the same conditions for what is not known here.
+  // Innermost stride == 1: a row is one run of memory.
+  int64_t innerStride = strides[rank - 1];
+  bool isKnown = ShapedType::isStatic(innerStride);
+  if (isKnown && innerStride != 1)
+    return CopyToDMA::Never;
+  // Row stride >= row width: the rows of a slab don't overlap.
+  if (rank >= 2) {
+    int64_t rowStride = strides[rank - 2];
+    // Both views have the same sizes: take the width from the type that has it.
+    int64_t width = sourceMemRefType.getDimSize(rank - 1);
+    if (ShapedType::isDynamic(width))
+      width = targetMemRefType.getDimSize(rank - 1);
+    if (ShapedType::isDynamic(rowStride) || ShapedType::isDynamic(width))
+      isKnown = false;
+    else if (rowStride < width)
+      return CopyToDMA::Never;
+  }
+  return isKnown ? CopyToDMA::Always : CopyToDMA::RuntimeChecked;
 }
 
 void addTypeConversions(MLIRContext *context,

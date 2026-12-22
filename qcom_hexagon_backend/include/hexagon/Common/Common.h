@@ -44,14 +44,23 @@ bool isContiguousMemrefType(MemRefType type);
 bool isStridedMultiDimMemrefType(mlir::MemRefType memRefType, int64_t &stride,
                                  int64_t &width);
 
-/// Whether HexmemCpyToDMA may be able to express a copy between these views.
-/// Either both are contiguous, or one is a contiguous view in VTCM and the
-/// other a strided view in DDR. Sizes and strides may be dynamic:
-/// HexmemCpyToDMA then checks whether the strided view can be copied as rows.
-/// Where the types decide that check, it folds at compile time, and a copy that
-/// fails it stays a copy. Otherwise the check runs at run time, with the copy
-/// as fallback.
-bool canPotentiallyLowerCopyToDMA(MemRefType source, MemRefType target);
+/// What HexmemCpyToDMA does with a copy, as far as the types tell.
+enum class CopyToDMA {
+  /// It stays a copy.
+  Never,
+  /// Whether it is a DMA or stays a copy is checked at run time.
+  RuntimeChecked,
+  /// It becomes a DMA, without a copy as fallback. If it has no elements, it is
+  /// erased, or skipped at run time.
+  Always,
+};
+
+/// Classifies a copy between these views. The DMA needs either two contiguous
+/// views, or a contiguous view in VTCM and a view in DDR made of rows: the
+/// innermost stride is 1 and the rows don't overlap. Sizes and strides may be
+/// dynamic. The result is RuntimeChecked if they leave open whether the DDR
+/// view is made of rows.
+CopyToDMA classifyCopyToDMA(MemRefType source, MemRefType target);
 
 // LLVM ptr type conversion to support llvm hexagon backend.
 void addTypeConversions(MLIRContext *context, LLVMTypeConverter &typeConverter);

@@ -19,8 +19,6 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/Matchers.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "hexmem-cpy-to-dma"
@@ -46,26 +44,18 @@ struct HexmemCpyToDMAPass
   void runOnOperation() override;
 };
 
-/// Records the operations a builder inserts.
-struct InsertedOps : public OpBuilder::Listener {
-  void notifyOperationInserted(Operation *op,
-                               OpBuilder::InsertPoint previous) override {
-    ops.push_back(op);
-  }
-  SmallVector<Operation *> ops;
-};
-
 static Value getI32Const(Location loc, IRRewriter &rewriter, int val) {
   return arith::ConstantIndexOp::create(rewriter, loc, val);
 }
 
-template <typename CopyOpTy> static bool isValidCandidate(CopyOpTy op) {
+/// Decides how to lower `op`, from its types alone.
+template <typename CopyOpTy> static CopyToDMA classifyCopy(CopyOpTy op) {
   auto sourceType = op.getSource().getType();
   auto targetType = op.getTarget().getType();
 
   if (isa<crouton::CroutonType>(sourceType) ||
       isa<crouton::CroutonType>(targetType))
-    return false;
+    return CopyToDMA::Never;
 
   auto sourceMemRefType = dyn_cast<MemRefType>(sourceType);
   auto targetMemRefType = dyn_cast<MemRefType>(targetType);
@@ -73,196 +63,86 @@ template <typename CopyOpTy> static bool isValidCandidate(CopyOpTy op) {
   assert(sourceMemRefType && targetMemRefType &&
          "Expected Memref type as source and target to copy op");
 
-  return canPotentiallyLowerCopyToDMA(sourceMemRefType, targetMemRefType);
+  return classifyCopyToDMA(sourceMemRefType, targetMemRefType);
 }
 
-template <typename CopyOpTy>
-void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
-                    IRRewriter &rewriter, Value zero, Value one) {
-  rewriter.setInsertionPoint(copyOp.getOperation());
-  auto loc = copyOp->getLoc();
-  auto source = copyOp.getSource();
-  auto target = copyOp.getTarget();
+/// The sizes of a copy.
+struct CopySizes {
+  SmallVector<Value> sizes;
+  /// Whether no size is 0. Null if all sizes are static.
+  Value hasElements;
+};
 
-  auto sourceType = source.getType();
-  auto targetType = target.getType();
-  assert(isa<MemRefType>(sourceType) && isa<MemRefType>(targetType));
-
-  MemRefType sourceMemRefType = cast<MemRefType>(sourceType);
-  MemRefType targetMemRefType = cast<MemRefType>(targetType);
-  int64_t rank = sourceMemRefType.getRank();
-
-  // Extract strides and offsets for source and target memrefs
-  SmallVector<int64_t, 4> sourceStrides, targetStrides;
-  int64_t srcOffset, targetOffset;
-
-  if (failed(sourceMemRefType.getStridesAndOffset(sourceStrides, srcOffset)) ||
-      failed(targetMemRefType.getStridesAndOffset(targetStrides, targetOffset)))
-    return;
-
-  int sourceMemSpace, targetMemSpace;
-  // Unknown memory space - don't lower
-  if (!(isMemorySpaceIntTypeOrDefault(sourceMemRefType, sourceMemSpace)) ||
-      !(isMemorySpaceIntTypeOrDefault(targetMemRefType, targetMemSpace)))
-    return;
-
-  // All early returns above are before any IR modification.
-
-  // The size of dimension `i`: static if either side gives it.
-  // not strictly necessary for correctness, but will make the conditions
-  // checked later (for dynamic sizes) fold away as constants
-  auto getStaticDimSize = [&](int64_t i) -> std::optional<int64_t> {
-    for (MemRefType type : {sourceMemRefType, targetMemRefType})
-      if (!ShapedType::isDynamic(type.getDimSize(i)))
-        return type.getDimSize(i);
-    return std::nullopt;
-  };
-  // Created once, where first needed: that point dominates every later use.
-  SmallVector<Value> dimSizes(rank);
-  auto createDimSize = [&](int64_t i) -> Value {
-    if (dimSizes[i])
-      return dimSizes[i];
-    if (std::optional<int64_t> size = getStaticDimSize(i))
-      return dimSizes[i] = getI32Const(loc, rewriter, *size);
+/// Creates the sizes of a copy. A size is static if either side gives it.
+static CopySizes createSizes(Location loc, IRRewriter &rewriter, Value source,
+                             Value target, Value zero) {
+  auto sourceType = cast<MemRefType>(source.getType());
+  auto targetType = cast<MemRefType>(target.getType());
+  CopySizes result;
+  for (int64_t i = 0; i < sourceType.getRank(); ++i) {
+    int64_t staticSize = sourceType.getDimSize(i);
+    if (ShapedType::isDynamic(staticSize))
+      staticSize = targetType.getDimSize(i);
+    if (ShapedType::isStatic(staticSize)) {
+      result.sizes.push_back(getI32Const(loc, rewriter, staticSize));
+      continue;
+    }
     Value index = i == 0 ? zero : getI32Const(loc, rewriter, i);
-    return dimSizes[i] = memref::DimOp::create(rewriter, loc, source, index);
-  };
-
-  // At most one side is not contiguous: a strided view in DDR (see
-  // canPotentiallyLowerCopyToDMA). The DMA takes its row stride.
-  Value stridedView;
-  ArrayRef<int64_t> viewStrides;
-  if (!isContiguousMemrefType(sourceMemRefType)) {
-    stridedView = source;
-    viewStrides = sourceStrides;
-  } else if (!isContiguousMemrefType(targetMemRefType)) {
-    stridedView = target;
-    viewStrides = targetStrides;
+    Value size = memref::DimOp::create(rewriter, loc, source, index);
+    result.sizes.push_back(size);
+    Value isNonZero = arith::CmpIOp::create(
+        rewriter, loc, arith::CmpIPredicate::ne, size, zero);
+    result.hasElements = result.hasElements
+                             ? arith::AndIOp::create(
+                                   rewriter, loc, result.hasElements, isNonZero)
+                             : isNonZero;
   }
+  return result;
+}
 
-  // The stride of dimension `i` of the strided view: static if its type
-  // gives it, else read from the view at run time.
-  memref::ExtractStridedMetadataOp metadata;
-  SmallVector<Value> strideValues(rank);
-  auto createStride = [&](int64_t i) -> Value {
-    if (strideValues[i])
-      return strideValues[i];
-    if (!ShapedType::isDynamic(viewStrides[i]))
-      return strideValues[i] = getI32Const(loc, rewriter, viewStrides[i]);
-    if (!metadata)
-      metadata =
-          memref::ExtractStridedMetadataOp::create(rewriter, loc, stridedView);
-    return strideValues[i] = metadata.getStrides()[i];
-  };
+/// Returns the side that is not contiguous, or null if both are. At most one
+/// side is not: a strided view in DDR (see classifyCopyToDMA).
+static Value getStridedView(Value source, Value target) {
+  for (Value view : {source, target})
+    if (!isContiguousMemrefType(cast<MemRefType>(view.getType())))
+      return view;
+  return nullptr;
+}
+
+/// Continues in a branch that skips an empty copy at run time, if the sizes
+/// are not all static.
+static void enterIfHasElements(Location loc, IRRewriter &rewriter,
+                               Value hasElements) {
+  if (!hasElements)
+    return;
+  auto ifOp = scf::IfOp::create(rewriter, loc, hasElements);
+  rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+}
+
+/// Emits the DMAs for a copy that has elements. `stridedView` is the side that
+/// is not contiguous, or null. It must be made of rows, `rowStride` apart.
+/// `rowStride` is only used if the rank is >= 2.
+static void emitDMA(Location loc, IRRewriter &rewriter, Value source,
+                    Value target, ArrayRef<Value> sizes, Value stridedView,
+                    Value rowStride, Value zero, Value one) {
+  int64_t rank = sizes.size();
 
   // The tag buffer for DMA operations.
-  Value tagAlloc;
-  auto createTagAlloc = [&]() {
-    auto tagType = MemRefType::get({1}, rewriter.getI32Type());
-    tagAlloc = memref::AllocOp::create(rewriter, loc, tagType);
-  };
+  auto tagType = MemRefType::get({1}, rewriter.getI32Type());
+  Value tagAlloc = memref::AllocOp::create(rewriter, loc, tagType);
 
   // Reuse shared constants for tag and index access
   SmallVector<Value, 1> tagIndex = {zero};
   SmallVector<Value, 8> zeroIndices(rank, zero);
 
-  // The conditions below are built with createOrFold, so those on static
-  // sizes and strides fold to constants. Record the ops created, to erase
-  // those left unused once the conditions have folded.
-  InsertedOps inserted;
-  OpBuilder::Listener *previousListener = rewriter.getListener();
-  rewriter.setListener(&inserted);
-  // helper for removal called later, before we return
-  auto eraseUnusedInsertedOps = [&]() {
-    rewriter.setListener(previousListener);
-    for (Operation *op : llvm::reverse(inserted.ops))
-      if (isOpTriviallyDead(op))
-        rewriter.eraseOp(op);
-  };
-  // condition creation helpers
-  auto createCmpFold = [&](arith::CmpIPredicate predicate, Value lhs,
-                           Value rhs) -> Value {
-    return rewriter.createOrFold<arith::CmpIOp>(loc, predicate, lhs, rhs);
-  };
-  auto createAndFold = [&](Value lhs, Value rhs) -> Value {
-    if (!lhs)
-      return rhs;
-    return rewriter.createOrFold<arith::AndIOp>(loc, lhs, rhs);
-  };
-  auto createMulFold = [&](Value lhs, Value rhs) -> Value {
-    if (!lhs)
-      return rhs;
-    return rewriter.createOrFold<arith::MulIOp>(loc, lhs, rhs);
-  };
-
-  // Whether there is something to copy: no size is 0.
-  SmallVector<Value> sizes;
-  Value hasElements;
-  for (int64_t i = 0; i < rank; ++i) {
-    sizes.push_back(createDimSize(i));
-    // Size != 0: dimension `i` has at least one element.
-    hasElements =
-        createAndFold(hasElements, createCmpFold(arith::CmpIPredicate::ne,
-                                                 sizes.back(), zero));
-  }
-
-  // Whether the strided view can be copied as rows, one 2-D slab of its two
-  // innermost dimensions at a time.
-  Value isRows;
-  if (stridedView) {
-    // Innermost stride == 1: a row is one run of memory.
-    isRows =
-        createCmpFold(arith::CmpIPredicate::eq, createStride(rank - 1), one);
-    // Row stride >= row width: the rows of a slab don't overlap.
-    if (rank >= 2)
-      isRows = createAndFold(isRows, createCmpFold(arith::CmpIPredicate::sge,
-                                                   createStride(rank - 2),
-                                                   createDimSize(rank - 1)));
-  }
-  // check which checks folded away and which branches we need to emit
-
-  // Never has elements: the copy is a no-op, erase it.
-  if (hasElements && matchPattern(hasElements, m_Zero())) {
-    DBG("erased, the copy has no elements: " << *copyOp.getOperation());
-    eraseUnusedInsertedOps();
-    rewriter.eraseOp(copyOp);
-    return;
-  }
-  // Never rows: keep the copy.
-  if (isRows && matchPattern(isRows, m_Zero())) {
-    DBG("not lowered, the view is not rows: " << *copyOp.getOperation());
-    eraseUnusedInsertedOps();
-    return;
-  }
-
-  // Not known: check at run time.
-  if (hasElements && !matchPattern(hasElements, m_One())) {
-    auto ifOp = scf::IfOp::create(rewriter, loc, hasElements);
-    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-    // insertion to if has elements to copy
-    // no need for else branch: nothing to do for 0-sized copy
-  }
-  // Not known: check at run time
-  if (isRows && !matchPattern(isRows, m_One())) {
-    auto ifOp =
-        scf::IfOp::create(rewriter, loc, isRows, /*withElseRegion=*/true);
-    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
-    // Keep the copy as fallback if, at run time, the view is not rows.
-    rewriter.clone(*copyOp.getOperation());
-    // Continue in the branch that uses the DMA.
-    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
-  }
-
-  createTagAlloc();
-
-  if (!stridedView || rank == 1) {
-    // Both sides are contiguous, or the strided view of rank 1 passed the
-    // check above and so is contiguous: one 1-D DMA.
-    Value numElements;
-    for (Value size : sizes)
-      numElements = createMulFold(numElements, size);
-    if (!numElements)
-      numElements = getI32Const(loc, rewriter, 1);
+  if (!stridedView || rank <= 1) {
+    // Both sides are contiguous, or the strided view is a single element or a
+    // single row: one 1-D DMA.
+    Value numElements =
+        sizes.empty() ? getI32Const(loc, rewriter, 1) : sizes.front();
+    for (Value size : llvm::drop_begin(sizes, sizes.empty() ? 0 : 1))
+      numElements =
+          rewriter.createOrFold<arith::MulIOp>(loc, numElements, size);
     memref::DmaStartOp::create(rewriter, loc, source, zeroIndices, target,
                                zeroIndices, numElements, tagAlloc, tagIndex);
     memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
@@ -299,11 +179,11 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
     ArrayRef<Value> sourceIndices = sourceIsStrided ? zeroIndices : slabIndices;
     ArrayRef<Value> targetIndices = sourceIsStrided ? slabIndices : zeroIndices;
 
-    Value numElements = createMulFold(sizes[rank - 2], sizes[rank - 1]);
+    Value numElements = rewriter.createOrFold<arith::MulIOp>(
+        loc, sizes[rank - 2], sizes[rank - 1]);
     memref::DmaStartOp::create(rewriter, loc, dmaSource, sourceIndices,
                                dmaTarget, targetIndices, numElements, tagAlloc,
-                               tagIndex, createStride(rank - 2),
-                               sizes[rank - 1]);
+                               tagIndex, rowStride, sizes[rank - 1]);
     memref::DmaWaitOp::create(rewriter, loc, tagAlloc, tagIndex, numElements);
     if (outerLoop)
       rewriter.setInsertionPointAfter(outerLoop);
@@ -311,32 +191,110 @@ void replaceWithDMA(CopyOpTy copyOp, FunctionOpInterface funcOp,
 
   // Deallocate tag buffer
   memref::DeallocOp::create(rewriter, loc, tagAlloc);
-  eraseUnusedInsertedOps();
+}
 
-  // Erase the original copy operation
+/// Lowers a copy classified as CopyToDMA::Always.
+template <typename CopyOpTy>
+static void replaceWithDMA(CopyOpTy copyOp, IRRewriter &rewriter, Value zero,
+                           Value one) {
+  rewriter.setInsertionPoint(copyOp);
+  Location loc = copyOp.getLoc();
+  Value source = copyOp.getSource();
+  Value target = copyOp.getTarget();
+
+  // No elements: the copy is a no-op.
+  if (llvm::is_contained(cast<MemRefType>(source.getType()).getShape(), 0) ||
+      llvm::is_contained(cast<MemRefType>(target.getType()).getShape(), 0)) {
+    DBG("erased, the copy has no elements: " << *copyOp.getOperation());
+    rewriter.eraseOp(copyOp);
+    return;
+  }
+
+  auto [sizes, hasElements] = createSizes(loc, rewriter, source, target, zero);
+
+  // The classification guarantees that the row stride is static.
+  Value stridedView = getStridedView(source, target);
+  Value rowStride;
+  if (stridedView && sizes.size() >= 2) {
+    auto viewType = cast<MemRefType>(stridedView.getType());
+    int64_t stride = viewType.getStridesAndOffset().first[sizes.size() - 2];
+    assert(ShapedType::isStatic(stride) && "expected a static row stride");
+    rowStride = getI32Const(loc, rewriter, stride);
+  }
+
+  enterIfHasElements(loc, rewriter, hasElements);
+  emitDMA(loc, rewriter, source, target, sizes, stridedView, rowStride, zero,
+          one);
+  rewriter.eraseOp(copyOp);
+}
+
+/// Lowers a copy classified as CopyToDMA::RuntimeChecked: a DMA if, at run
+/// time, the strided view is made of rows, else the original copy.
+template <typename CopyOpTy>
+static void replaceWithRuntimeCheckedDMA(CopyOpTy copyOp, IRRewriter &rewriter,
+                                         Value zero, Value one) {
+  rewriter.setInsertionPoint(copyOp);
+  Location loc = copyOp.getLoc();
+  Value source = copyOp.getSource();
+  Value target = copyOp.getTarget();
+
+  auto [sizes, hasElements] = createSizes(loc, rewriter, source, target, zero);
+  int64_t rank = sizes.size();
+
+  Value stridedView = getStridedView(source, target);
+  assert(stridedView && "only a strided view needs a check");
+
+  // A stride is static if the type gives it, else read from the view.
+  SmallVector<int64_t> staticStrides =
+      cast<MemRefType>(stridedView.getType()).getStridesAndOffset().first;
+  memref::ExtractStridedMetadataOp metadata;
+  auto createStride = [&](int64_t i) -> Value {
+    if (ShapedType::isStatic(staticStrides[i]))
+      return getI32Const(loc, rewriter, staticStrides[i]);
+    if (!metadata)
+      metadata =
+          memref::ExtractStridedMetadataOp::create(rewriter, loc, stridedView);
+    return metadata.getStrides()[i];
+  };
+
+  // Innermost stride == 1: a row is one run of memory.
+  Value isRows = rewriter.createOrFold<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, createStride(rank - 1), one);
+  // Row stride >= row width: the rows of a slab don't overlap.
+  Value rowStride;
+  if (rank >= 2) {
+    rowStride = createStride(rank - 2);
+    Value isApart = rewriter.createOrFold<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sge, rowStride, sizes[rank - 1]);
+    isRows = rewriter.createOrFold<arith::AndIOp>(loc, isRows, isApart);
+  }
+
+  enterIfHasElements(loc, rewriter, hasElements);
+  auto ifOp = scf::IfOp::create(rewriter, loc, isRows, /*withElseRegion=*/true);
+  // Not rows: keep the copy.
+  rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+  rewriter.clone(*copyOp.getOperation());
+  // Rows: use the DMA.
+  rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+  emitDMA(loc, rewriter, source, target, sizes, stridedView, rowStride, zero,
+          one);
   rewriter.eraseOp(copyOp);
 }
 
 void HexmemCpyToDMAPass::runOnOperation() {
   auto funcOp = getOperation();
   IRRewriter rewriter(&getContext());
-  SmallVector<Operation *> candidates;
+  SmallVector<std::pair<Operation *, CopyToDMA>> candidates;
 
-  funcOp.walk([&](hexagonmem::CopyOp op) {
-    if (isValidCandidate(op)) {
-      DBG("selected candidate: " << op);
-      candidates.push_back(op.getOperation());
-    }
-    return WalkResult::advance();
-  });
-
-  funcOp.walk([&](memref::CopyOp op) {
-    if (isValidCandidate(op)) {
-      DBG("selected candidate: " << op);
-      candidates.push_back(op.getOperation());
-    }
-    return WalkResult::advance();
-  });
+  auto addCandidate = [&](auto op) {
+    CopyToDMA lowering = classifyCopy(op);
+    if (lowering == CopyToDMA::Never)
+      return;
+    DBG("selected candidate: " << op);
+    candidates.emplace_back(op.getOperation(), lowering);
+  };
+  funcOp.walk([&](hexagonmem::CopyOp op) { addCandidate(op); });
+  funcOp.walk([&](memref::CopyOp op) { addCandidate(op); });
 
   if (candidates.empty())
     return;
@@ -348,11 +306,17 @@ void HexmemCpyToDMAPass::runOnOperation() {
   Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
 
-  for (auto *op : candidates) {
+  for (auto [op, lowering] : candidates) {
+    auto replace = [&, lowering = lowering](auto copyOp) {
+      if (lowering == CopyToDMA::Always)
+        replaceWithDMA(copyOp, rewriter, zero, one);
+      else
+        replaceWithRuntimeCheckedDMA(copyOp, rewriter, zero, one);
+    };
     if (auto hexOp = dyn_cast<hexagonmem::CopyOp>(op))
-      replaceWithDMA(hexOp, funcOp, rewriter, zero, one);
-    else if (auto memOp = dyn_cast<memref::CopyOp>(op))
-      replaceWithDMA(memOp, funcOp, rewriter, zero, one);
+      replace(hexOp);
+    else
+      replace(cast<memref::CopyOp>(op));
   }
 }
 } // namespace
